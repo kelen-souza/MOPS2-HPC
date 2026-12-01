@@ -191,7 +191,6 @@ def split_sequences(multifasta_file, sequence_dir):
         record_ids.append(f"{seq_id}.fasta")
     return record_ids
 
-@task(metrics=IN, returns=float)
 def compute_identity(metrics):
     matches = float(metrics["matches"])
     mismatches = float(metrics["mismatches"])
