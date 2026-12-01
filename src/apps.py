@@ -101,7 +101,7 @@ def choose_threads(complexity, model_params):
 @constraint(computing_units="$threads")
 @binary(
     binary="masa-openmp",
-    args="--work-dir {{work_dir}} {{input_1}} {{input_2}}"
+    args="--alignment-edges=++ --no-block-pruning --work-dir {{work_dir}} {{input_1}} {{input_2}}"
 )
 @task(
     work_dir=IN,
