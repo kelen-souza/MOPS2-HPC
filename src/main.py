@@ -1,3 +1,4 @@
+
 from pycompss.api.api import compss_wait_on
 import apps
 import argparse
@@ -7,93 +8,70 @@ import logging
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.DEBUG)
+logger.setLevel(logging.INFO)
 
 def main(input_alignment_file, base_work_dir, max_sequences, pastar_threads, similar, bench_file):
     align_out = "alignment.00.txt"
-
     logger.info(f"Creating sequences directories...")
-    sequence_dir = compss_wait_on(apps.create_dir(os.path.join(base_work_dir, "sequences")))
-
+    sequence_dir = os.path.join(base_work_dir, "sequences")
+    os.makedirs(sequence_dir, exist_ok=True)
     logger.info(f"Splitting the sequences...")
     split_files = compss_wait_on(apps.split_sequences(input_alignment_file, sequence_dir))
-
     logger.info(f"Creating pairs directories...")
-    pairs_rootdir = compss_wait_on(apps.create_dir(os.path.join(base_work_dir, "pair_sequences"))    )
-
+    pairs_rootdir = os.path.join(base_work_dir, "pair_sequences")
+    os.makedirs(pairs_rootdir, exist_ok=True)
     pair_ids = []
-    folders = []
-
     logger.info(f"Creating the pairs files...")
     for i in range(len(split_files)):
         for j in range(i + 1, len(split_files)):
             pair_id = (split_files[i].split(".")[-2] + "_" + split_files[j].split(".")[-2])
-            folders.append(apps.create_dir(os.path.join(pairs_rootdir, pair_id)))
+            pair_dir = os.path.join(pairs_rootdir, pair_id)
+            os.makedirs(pair_dir, exist_ok=True)
             pair_ids.append((split_files[i], split_files[j]))
-
-    compss_wait_on(folders)
-
     raw_metrics = []
-
     logger.info(f"Loading benchmark file...")
     data = apps.load_benchmark(bench_file)
-
     logger.info(f"Training regression model...")
-    coef = apps.train_model(data)
-
+    coef = compss_wait_on(apps.train_model(data))
+    logger.info("Getting sequences lengths...")
+    sequence_lengths = {}
+    for seq in split_files:
+        seq_path = os.path.join(sequence_dir, seq)
+        sequence_lengths[seq] = apps.get_seq_length(seq_path)
     logger.info(f"Running MASA on the pairs...")
     for seq1, seq2 in pair_ids:
         pair_id = seq1.split(".")[-2] + "_" + seq2.split(".")[-2]
         pair_dir = os.path.join(pairs_rootdir, pair_id)
         seq1f = os.path.join(sequence_dir, seq1)
         seq2f = os.path.join(sequence_dir, seq2)
-
-        logger.info("Getting sequences lengths...")
-        l_seq1 = apps.get_seq_length(seq1f)
-        l_seq2 = apps.get_seq_length(seq2f)
-
-        l_seq1 = compss_wait_on(l_seq1)
-        l_seq2 = compss_wait_on(l_seq2)
-
+        l_seq1 = sequence_lengths[seq1]
+        l_seq2 = sequence_lengths[seq2]
         complexity = l_seq1 * l_seq2
-
         logger.info("Choosing the best number of threads...")
         best_thread = apps.choose_threads(complexity, coef)
-        best_thread = compss_wait_on(best_thread)
-
         alignf = Path(os.path.join(pair_dir, align_out))
-
         logger.info(
             f"Pair {seq1} x {seq2}: "
             f"lengths=({l_seq1}, {l_seq2}), "
             f"complexity={complexity}, "
             f"selected_threads={best_thread}"
         )
-
         apps.masa(pair_dir, seq1f, seq2f, alignf, best_thread)
-
         metrics = apps.get_metrics(pair_dir, alignf, seq1, seq2)
         raw_metrics.append(metrics)
-
+    logger.info("Waiting for pairwise metrics...")
+    raw_metrics = compss_wait_on(raw_metrics)
     identities = []
-
     logger.info(f"Computing the metrics...")
     for m in raw_metrics:
         identities.append(apps.compute_identity(m))
-
-    identities = compss_wait_on(identities)
-
     pairs = []
-
     for (seq1, seq2), identity in zip(pair_ids, identities):
         pairs.append((seq1, seq2, identity))
-
     similarity = {s: {} for s in split_files}
-
     for s1, s2, identity in pairs:
         similarity[s1][s2] = identity
         similarity[s2][s1] = identity
-
     if not similar:
         distance = {
             s: {t: 100.0 - similarity[s][t] for t in similarity[s]} for s in similarity
@@ -102,59 +80,42 @@ def main(input_alignment_file, base_work_dir, max_sequences, pastar_threads, sim
     else:
         distance = similarity
         metric_name = "average pairwise identity"
-
     avg_metric = {}
-
     for s in split_files:
         if distance[s]:
             avg_metric[s] = sum(distance[s].values()) / len(distance[s])
         else:
             avg_metric[s] = 0.0
-
     first_selected = max(avg_metric, key=avg_metric.get)
-
     logger.info(f"First sequence selected: {first_selected}")
     logger.info(f"Similar: {similar}")
     logger.info(f"Metric used: {metric_name}")
     logger.info(f"Average metric value: {avg_metric[first_selected]:.6f}")
     logger.info(f"Average metric value: {avg_metric[first_selected]:.6f}")
-
     buffer = ""
     buffer = "Pairwise values:\n"
-
     for other in distance[first_selected]:
         buffer += (
             f"\t\t{first_selected} vs {other}: "
             + f"{distance[first_selected][other]:.6f}\n"
         )
-
     logger.info(buffer)
-
     logger.info(f"Writing pairwise sequences CSV...")
     csv_out = os.path.join(base_work_dir, "pairwise_identity.csv")
     apps.write_pairwise_csv(pairs, csv_out)
-
     logger.info(f"Selecting the sequences...")
     selected = apps.maxmin_selection(pairs, split_files, max_sequences, similar)
-
     joined_sequences = os.path.join(base_work_dir, "selected_sequences.fasta")
-
     logger.info(f"Writing the selected sequences into a file...")
     apps.write_selected_sequences(selected, sequence_dir, joined_sequences)
-
     msa_alignment = os.path.join(base_work_dir, "msa_alignment.fasta")
-
     logger.info(f"Running MASA...")
     compss_wait_on(apps.pastar(msa_alignment, pastar_threads, joined_sequences))
-
     logger.info("Finished the execution!")
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-
     parser.add_argument("-i", "--input", type=str, required=True, help="Multifasta file used as input")
-
     parser.add_argument(
         "-w",
         "--workdir",
@@ -196,27 +157,21 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
-
     similar = False
     if args.mode == "similar":
         similar = True
-
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_filename = f"wf_run_{timestamp}.log"
-
     formatter = logging.Formatter(
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S"
     )
-
     file_handler = logging.FileHandler(log_filename)
     file_handler.setLevel(logging.INFO)
-    # save only info in the file
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
-
     console_handler = logging.StreamHandler()
-    console_handler.setLevel(logging.DEBUG)
+    console_handler.setLevel(logging.INFO)
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)
 

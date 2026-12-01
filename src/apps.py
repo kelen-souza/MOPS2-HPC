@@ -3,121 +3,105 @@ from pycompss.api.binary import binary
 from pycompss.api.constraint import constraint
 from pycompss.api.parameter import *
 import os
+import math
+import numpy as np
 
-MASA_BINARY = "cudalign"
+MASA_BINARY = "masa-openmp"
 
-@task(seq=FILE_IN, returns=int)
 def get_seq_length(seq):
     total_len = 0
-
     with open(seq, "r") as f:
         for line in f:
-            # Pula linhas de cabeçalho
             if line.startswith(">"):
                 continue
-            # Remove quebras de linha e soma o tamanho do texto
             total_len += len(line.rstrip())
-
     return total_len
 
 @task(csv_file=FILE_IN, returns=list)
 def load_benchmark(csv_file):
     import csv
-
+    import re
     observations = []
-
-    with open(csv_file) as f:
+    length_pattern = re.compile(r"(\d+)nt")
+    with open(csv_file, newline="") as f:
         reader = csv.DictReader(f)
-
+        required = {"seq1", "seq2", "threads", "replicate", "real"}
+        if not required.issubset(reader.fieldnames or []):
+            raise ValueError(f"Invalid benchmark columns: {reader.fieldnames}")
         for row in reader:
-            threads = int(row["Threads"])
-
-            for col in row:
-                if col == "Threads":
-                    continue
-
-                size = int(col.replace("nt", ""))
-                complexity = size * size
-                runtime = float(row[col])
-
-                observations.append(
-                    (
-                        complexity,
-                        threads,
-                        runtime
-                    )
+            if not all(row.get(col) for col in required):
+                continue
+            threads = int(row["threads"])
+            replicate = int(row["replicate"])
+            runtime = float(row["real"])
+            if replicate == 0 or threads <= 0 or runtime <= 0:
+                continue
+            match1 = length_pattern.search(row["seq1"])
+            match2 = length_pattern.search(row["seq2"])
+            if not match1 or not match2:
+                raise ValueError(
+                    f"Could not extract sequence lengths: "
+                    f"{row['seq1']}, {row['seq2']}"
                 )
-
+            complexity = int(match1.group(1)) * int(match2.group(1))
+            observations.append((complexity, threads, runtime))
+    if not observations:
+        raise ValueError("No valid benchmark observations found.")
     return observations
 
 @task(data=IN, returns=tuple)
 def train_model(data):
     import math
     import numpy as np
-
-    X = []
-    y = []
-
+    X, y = [], []
     for complexity, threads, runtime in data:
         x = math.log(complexity)
-        t = threads
-
-        X.append([
-            1,
-            x,
-            x * x,
-            t,
-            t * t,
-            x * t
-        ])
-
-        y.append(runtime)
-
-    coef, _, _, _ = np.linalg.lstsq(
-        np.array(X),
-        np.array(y),
-        rcond=None
+        z = math.log(threads)
+        X.append([x, x*x, z, z*z, x*z])
+        y.append(math.log(runtime))
+    X = np.array(X, dtype=float)
+    y = np.array(y, dtype=float)
+    mean = X.mean(axis=0)
+    scale = X.std(axis=0)
+    scale[scale == 0] = 1.0
+    X_scaled = (X - mean) / scale
+    X_design = np.column_stack((np.ones(len(X)), X_scaled))
+    params, _, _, _ = np.linalg.lstsq(X_design, y, rcond=None)
+    intercept = params[0]
+    coefficients = params[1:]
+    residuals = y - X_design @ params
+    smearing_factor = np.mean(np.exp(residuals))
+    return (
+        float(intercept),
+        coefficients.tolist(),
+        mean.tolist(),
+        scale.tolist(),
+        float(smearing_factor)
     )
 
-    return coef
-
-@task(complexity=IN, coef=IN, returns=int)
-def choose_threads(complexity, coef):
-    import math
-
-    candidates = [1, 2, 4, 8, 16, 32, 48]
-    best_threads = 1
-    best_time = float("inf")
-
+def choose_threads(complexity, model_params):
+    intercept, coef, mean, scale, smearing = model_params
     x = math.log(complexity)
-
+    candidates = [1, 2, 4, 8, 16, 32, 48]
+    best_threads = candidates[0]
+    best_time = float("inf")
     for t in candidates:
-        predicted = (
-            coef[0]
-            + coef[1] * x
-            + coef[2] * (x ** 2)
-            + coef[3] * t
-            + coef[4] * (t ** 2)
-            + coef[5] * x * t
+        z = math.log(t)
+        features = [x, x*x, z, z*z, x*z]
+        predicted = intercept + sum(
+            c * (v - m) / s
+            for c, v, m, s in zip(features, coef, mean, scale)
         )
-
-        if predicted < best_time:
-            best_time = predicted
+        predicted_time = math.exp(max(-700, min(700, predicted))) * smearing
+        if predicted_time < best_time:
+            best_time = predicted_time
             best_threads = t
-
     return best_threads
-
-@task(returns=str)
-def create_dir(dir):
-    import os
-
-    os.makedirs(dir, exist_ok=True)
-    return dir
 
 @constraint(computing_units="$threads")
 @binary(
-    binary="cudalign",
-    args="--alignment-edges=++ --work-dir {{work_dir}} {{input_1}} {{input_2}}"
+    binary="masa-openmp",
+    args="--work-dir {{work_dir}} {{input_1}} {{input_2}}"
 )
 @task(
     work_dir=IN,
@@ -128,7 +112,6 @@ def create_dir(dir):
 )
 def masa(work_dir, input_1, input_2, alignment_file, threads):
     """Runs the MASA binary through pycompss
-
      Args:
          work_dir (str): the working directory parameter
          input_1 (str): name of the first fasta file
@@ -140,85 +123,72 @@ def masa(work_dir, input_1, input_2, alignment_file, threads):
 def get_metrics(pair_dir, alignment_file, seq1_ac, seq2_ac):
     """Get the metrics from a pair-wise alignment file generated by the MASA execution
      extracting the needed metadata, as Total score, Matches, Mismatches, Gap openings, and Gap extentions.
-
      Args:
          alignment_file (str): pair-wise alignment file generated by the MASA execution
-
      Returns:
          dict: dictionary contaning the metrics of the alignment file
      """
     import re
-    import os
     from pathlib import Path
     from pycompss.api.api import compss_open
-
-    metrics = dict()
-
+    metrics = {}
     with compss_open(str(alignment_file), "r") as f:
         text = f.read()
 
-        total_score_str = re.findall(r"Total Score:\s+\d+", text)
-        matches_str = re.findall(r"Matches:\s+\d+", text)
-        mismatches_str = re.findall(r"Mismatches:\s+\d+", text)
-        gap_openings_str = re.findall(r"Gap Openings:\s+\d+", text)
-        gap_extentions_str = re.findall(r"Gap Extentions:\s+\d+", text)
-
-        if len(total_score_str) > 0:
-            metrics["total_score"] = float(
-                (total_score_str[0].split(":")[1]).strip()
-            )
-
-        if len(matches_str) > 0:
-            metrics["matches"] = float(
-                (matches_str[0].split(":")[1]).strip()
-            )
-
-        if len(mismatches_str) > 0:
-            metrics["mismatches"] = float(
-                (mismatches_str[0].split(":")[1]).strip()
-            )
-
-        if len(gap_openings_str) > 0:
-            metrics["gap_openings"] = float(
-                (gap_openings_str[0].split(":")[1]).strip()
-            )
-
-        if len(gap_extentions_str) > 0:
-            metrics["gap_extentions"] = float(
-                (gap_extentions_str[0].split(":")[1]).strip()
-            )
-
-        metrics["sequence_1"] = seq1_ac
-        metrics["sequence_2"] = seq2_ac
-
+    patterns = {
+        "total_score": r"Total Score:\s+(-?\d+(?:\.\d+)?)",
+        "matches": r"Matches:\s+(-?\d+(?:\.\d+)?)",
+        "mismatches": r"Mismatches:\s+(-?\d+(?:\.\d+)?)",
+        "gap_openings": r"Gap Openings:\s+(-?\d+(?:\.\d+)?)",
+        "gap_extentions": r"Gap Extentions:\s+(-?\d+(?:\.\d+)?)"
+    }
+    for key, pattern in patterns.items():
+        match = re.search(pattern, text)
+        if match:
+            metrics[key] = float(match.group(1))
+    required_metrics = [
+        "matches",
+        "mismatches",
+        "gap_openings",
+        "gap_extentions"
+    ]
+    missing = [
+        key for key in required_metrics
+        if key not in metrics
+    ]
+    if missing:
+        raise ValueError(
+            f"Missing alignment metrics in {alignment_file}: "
+            f"{missing}"
+        )
+    metrics["sequence_1"] = seq1_ac
+    metrics["sequence_2"] = seq2_ac
     return metrics
 
 @task(multifasta_file=FILE_IN, sequence_dir=IN, returns=list)
 def split_sequences(multifasta_file, sequence_dir):
     """Split a multifasta file into N fasta files, with one sequence each
-
      Args:
          multifasta_file (str): multifasta file containning the sequences
-
      Returns:
          dict: List of all the sequences files
      """
     from Bio import SeqIO
-    import os
-
-    records = list(SeqIO.parse(multifasta_file, "fasta"))
-    record_ids = list()
-
-    for r in records:
-        if len(r.id) > 8:
-            seq_id = r.id[:8]
+    records = list(
+        SeqIO.parse(multifasta_file, "fasta")
+    )
+    record_ids = []
+    for record in records:
+        if len(record.id) > 8:
+            seq_id = record.id[:8]
         else:
-            seq_id = r.id
-
-        out_file = os.path.join(sequence_dir, f"{seq_id}.fasta")
-        SeqIO.write(r, out_file, "fasta")
+            seq_id = record.id
+        out_file = os.path.join(
+            sequence_dir,
+            f"{seq_id}.fasta"
+        )
+        SeqIO.write(record, out_file, "fasta")
         record_ids.append(f"{seq_id}.fasta")
-
     return record_ids
 
 @task(metrics=IN, returns=float)
@@ -227,23 +197,17 @@ def compute_identity(metrics):
     mismatches = float(metrics["mismatches"])
     gap_openings = float(metrics["gap_openings"])
     gap_extentions = float(metrics["gap_extentions"])
-
     alignment_length = (matches + mismatches + gap_openings + gap_extentions)
-
     if alignment_length == 0:
         return 0.0
-
     return (matches / alignment_length) * 100.0
-
 
 @task(pairs=IN, sequences=IN, k=IN, similar=IN, returns=list)
 def maxmin_selection(pairs, sequences, k, similar):
     similarity = {s: {} for s in sequences}
-
     for s1, s2, identity in pairs:
         similarity[s1][s2] = identity
         similarity[s2][s1] = identity
-
     if not similar:
         distance = {
             s: {
@@ -254,47 +218,34 @@ def maxmin_selection(pairs, sequences, k, similar):
         }
     else:
         distance = similarity
-
     avg_metric = {}
-
     for s in sequences:
         if distance[s]:
             avg_metric[s] = sum(distance[s].values()) / len(distance[s])
         else:
             avg_metric[s] = 0.0
-
     selected = [max(avg_metric, key=avg_metric.get)]
-
     while len(selected) < k:
         best_seq = None
         best_score = -1.0
-
         for s in sequences:
             if s in selected:
                 continue
-
             values = [
                 distance[s][x]
                 for x in selected
                 if x in distance[s]
             ]
-
             if not values:
                 continue
-
             min_value = min(values)
-
             if min_value > best_score:
                 best_score = min_value
                 best_seq = s
-
         if best_seq is None:
             break
-
         selected.append(best_seq)
-
     return selected
-
 
 @task(selected=COLLECTION_IN, sequence_dir=IN, output_fasta=FILE_OUT)
 def write_selected_sequences(selected, sequence_dir, output_fasta):
@@ -306,15 +257,11 @@ def write_selected_sequences(selected, sequence_dir, output_fasta):
 @task(pairs=COLLECTION_IN, output_csv=FILE_OUT)
 def write_pairwise_csv(pairs, output_csv):
     import csv
-
     with open(output_csv, "w", newline="") as csvfile:
         writer = csv.writer(csvfile)
-
         writer.writerow(["seq1", "seq2", "identity"])
-
         for s1, s2, identity in pairs:
             writer.writerow([s1, s2, round(identity, 4)])
-
 
 @binary(binary="msa_pastar", args="-f {{output}} -t {{threads}} {{input_}}")
 @task(output=FILE_OUT, threads=IN, input_=FILE_IN)
