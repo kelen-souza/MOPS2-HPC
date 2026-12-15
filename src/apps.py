@@ -80,25 +80,25 @@ def train_model(data):
     )
 
 def choose_threads(complexity, model_params):
-    intercept, coef, mean, scale, smearing = model_params
+    intercept, coefficients, means, scales, smearing = model_params
     x = math.log(complexity)
     candidates = [1, 2, 4, 8, 16, 32, 48]
     best_threads = candidates[0]
     best_time = float("inf")
-    for t in candidates:
-        z = math.log(t)
-        features = [x, x*x, z, z*z, x*z]
-        predicted = intercept + sum(
-            c * (v - m) / s
-            for c, v, m, s in zip(features, coef, mean, scale)
+    for threads in candidates:
+        z = math.log(threads)
+        features = [x, x * x, z, z * z, x * z]
+        predicted_log = intercept + sum(
+            coef * (value - mean) / scale
+            for value, coef, mean, scale in zip(features, coefficients, means, scales)
         )
-        predicted_time = math.exp(max(-700, min(700, predicted))) * smearing
+        predicted_time = math.exp(max(-700, min(700, predicted_log))) * smearing
         if predicted_time < best_time:
             best_time = predicted_time
-            best_threads = t
+            best_threads = threads
     return best_threads
 
-@constraint(computing_units="$threads")
+@constraint(computing_units="threads")
 @binary(
     binary="masa-openmp",
     args="--alignment-edges=++ --no-block-pruning --work-dir {{work_dir}} {{input_1}} {{input_2}}"
@@ -134,7 +134,6 @@ def get_metrics(pair_dir, alignment_file, seq1_ac, seq2_ac):
     metrics = {}
     with compss_open(str(alignment_file), "r") as f:
         text = f.read()
-
     patterns = {
         "total_score": r"Total Score:\s+(-?\d+(?:\.\d+)?)",
         "matches": r"Matches:\s+(-?\d+(?:\.\d+)?)",
